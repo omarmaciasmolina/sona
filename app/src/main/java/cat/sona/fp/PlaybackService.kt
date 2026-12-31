@@ -18,6 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
 import java.text.Collator
 import java.text.Normalizer
 import java.util.Locale
@@ -61,8 +64,28 @@ class PlaybackService : MediaLibraryService() {
 
     private fun merge(list: List<Release>) = list.forEach { known.putIfAbsent(it.id, it) }
 
+    private val lock = Mutex()
+    private val searched = mutableSetOf<String>()
+
+    // El llistat es desa al mòbil i només es torna a demanar un cop al dia
+    private suspend fun ensureLoaded(): Unit = lock.withLock {
+        if (loaded) return@withLock
+        val file = File(filesDir, "releases.tsv")
+        if (System.currentTimeMillis() - file.lastModified() < 24 * 60 * 60 * 1000L) {
+            merge(file.readLines().map { it.split('\t') }.filter { it.size == 4 }
+                .map { Release(it[0], it[1], it[2], it[3]) })
+        }
+        if (known.isEmpty()) {
+            merge(Fairplayer.releases())
+            file.writeText(known.values.joinToString("\n") { r ->
+                listOf(r.id, r.title, r.artist, r.cover).joinToString("\t") { it.replace('\t', ' ').replace('\n', ' ') }
+            })
+        }
+        loaded = true
+    }
+
     private suspend fun all(): List<Release> {
-        if (!loaded) { merge(Fairplayer.releases()); loaded = true }
+        ensureLoaded()
         return known.values.sortedWith(compareBy(collator) { it.title })
     }
 
@@ -95,9 +118,9 @@ class PlaybackService : MediaLibraryService() {
         id.startsWith("A:") -> {
             val key = id.removePrefix("A:")
             fun own() = known.values.filter { name(it).lowercase() == key }
-            if (!loaded) { merge(Fairplayer.releases()); loaded = true }
+            ensureLoaded()
             // Completa la discografia amb la cerca i la pàgina de l'artista
-            own().firstOrNull()?.let { runCatching { merge(Fairplayer.search(name(it))) } }
+            own().firstOrNull()?.takeIf { searched.add(key) }?.let { runCatching { merge(Fairplayer.search(name(it))) } }
             own().map { album(it) }
         }
         id.startsWith("S:") -> {

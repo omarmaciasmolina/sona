@@ -51,6 +51,7 @@ object Fairplayer {
             val doc = get(url)
             found += cards(doc)
             pending += doc.select("[hx-get*=/player/all/]").map { it.absUrl("hx-get") }
+                .filter { "/player/all/releases" in it }
         }
         check(found.isNotEmpty()) { "Cap llançament: potser ha canviat el format de la pàgina" }
         return found.distinctBy { it.id }
