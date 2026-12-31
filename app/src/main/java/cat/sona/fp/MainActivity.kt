@@ -151,7 +151,7 @@ private fun App(future: ListenableFuture<MediaBrowser>) {
                         artist != null -> children
                         query == null -> artists
                         text.length < 2 -> emptyList()
-                        else -> (artists + albums).filter { it.title.contains(text, true) }
+                        else -> (artists + albums).filter { it.title.contains(text, true) || it.subtitle.contains(text, true) }
                     }
                     LazyVerticalGrid(GridCells.Adaptive(140.dp),
                         state = if (folder == null && query == null) grid else rememberLazyGridState(),
@@ -162,7 +162,7 @@ private fun App(future: ListenableFuture<MediaBrowser>) {
                             Column(Modifier.clickable { open(item) }) {
                                 Cover(item, Modifier.fillMaxWidth().aspectRatio(1f))
                                 Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(item.subtitle, maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                                Text(item.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }
