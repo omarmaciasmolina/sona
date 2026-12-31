@@ -55,11 +55,16 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private val root by lazy { item("root", "Sona FP", "", "", true) }
-    private var releases: List<Release>? = null
+    private val known = linkedMapOf<String, Release>()
+    private var loaded = false
     private val collator = Collator.getInstance(Locale("ca"))
 
-    private suspend fun all() = releases ?: Fairplayer.releases()
-        .sortedWith(compareBy(collator) { it.title }).also { releases = it }
+    private fun merge(list: List<Release>) = list.forEach { known.putIfAbsent(it.id, it) }
+
+    private suspend fun all(): List<Release> {
+        if (!loaded) { merge(Fairplayer.releases()); loaded = true }
+        return known.values.sortedWith(compareBy(collator) { it.title })
+    }
 
     private fun album(r: Release) = item(r.id, r.title, r.artist, r.cover, true)
 
@@ -84,7 +89,19 @@ class PlaybackService : MediaLibraryService() {
         id == "artists" -> artists()
         id == "albums" -> all().map { album(it) }
         id.startsWith("L:") -> artists().filter { letter(it) == id.removePrefix("L:") }
-        id.startsWith("A:") -> all().filter { name(it).lowercase() == id.removePrefix("A:") }.map { album(it) }
+        id.startsWith("A:") -> {
+            val key = id.removePrefix("A:")
+            fun own() = known.values.filter { name(it).lowercase() == key }
+            if (!loaded) { merge(Fairplayer.releases()); loaded = true }
+            // Completa la discografia amb la cerca i la pàgina de l'artista
+            own().firstOrNull()?.let { runCatching { merge(Fairplayer.search(name(it))) } }
+            own().map { album(it) }
+        }
+        id.startsWith("S:") -> {
+            all()
+            merge(Fairplayer.search(id.removePrefix("S:")))
+            emptyList<MediaItem>()
+        }
         else -> cache[id] ?: Fairplayer.tracks(id).mapIndexed { i, t ->
             item("$id|$i", t.title, t.artist, t.cover, false, t.url)
         }.also { if (it.isNotEmpty()) cache[id] = it }
@@ -107,6 +124,15 @@ class PlaybackService : MediaLibraryService() {
                     LibraryResult.ofError(SessionError.ERROR_IO)
                 }
             }
+
+        private suspend fun expand(id: String): List<MediaItem> =
+            if ('|' in id) children(id.substringBeforeLast('|')).filter { it.mediaId == id }
+            else children(id)
+
+        // Afegir a la cua: una cançó o un disc sencer
+        override fun onAddMediaItems(mediaSession: MediaSession, controller: MediaSession.ControllerInfo,
+                                     mediaItems: List<MediaItem>) =
+            scope.future { mediaItems.flatMap { expand(it.mediaId) }.toMutableList() }
 
         // En triar una cançó, es posa a la cua tot el disc
         override fun onSetMediaItems(mediaSession: MediaSession, controller: MediaSession.ControllerInfo,

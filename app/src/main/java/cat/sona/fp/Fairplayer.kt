@@ -1,10 +1,11 @@
 package cat.sona.fp
 
 import android.net.Uri
-import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 
 data class Release(val id: String, val title: String, val artist: String, val cover: String)
 data class Track(val title: String, val artist: String, val url: String, val cover: String)
@@ -19,28 +20,63 @@ object Fairplayer {
 
     private fun domain(host: String?) = host.orEmpty().lowercase().removePrefix("www.")
 
-    /** Catàlegs Faircamp verificats: domini -> adreça base */
-    private suspend fun catalogs(): Map<String, String> =
-        get("$ROOT/hub/").select("a[href]")
-            .filter { a ->
-                a.text().contains("faircamp", true) &&
-                    a.select(".bg-success, [title^=verif], [title^=Verif]").isNotEmpty()
-            }
-            .associate { domain(Uri.parse(it.absUrl("href")).host) to it.absUrl("href") }
+    private var hub: Map<String, String>? = null
 
-    suspend fun releases(): List<Release> {
-        val verified = catalogs()
-        val list = get("$ROOT/player/all/releases").select("a[hx-get*=/player/release/]").mapNotNull { a ->
-            val id = Uri.decode(a.attr("hx-get").substringAfter("/player/release/").substringBefore('?').trim('/'))
-            if (domain(id.substringAfter('@').substringBefore(':')) !in verified) return@mapNotNull null
-            val p = a.select("p")
-            val title = p.firstOrNull { it.hasAttr("title") }?.attr("title") ?: p.firstOrNull()?.text()
-            Release(id, title ?: return@mapNotNull null, p.getOrNull(1)?.text().orEmpty(),
+    /** Adreces dels Faircamp del hub (només per refrescar l'àudio, no filtren res) */
+    private suspend fun catalogs(): Map<String, String> = hub ?: get("$ROOT/hub/").select("a[href]")
+        .filter { it.text().contains("faircamp", true) }
+        .associate { domain(Uri.parse(it.absUrl("href")).host) to it.absUrl("href") }
+        .also { hub = it }
+
+    private fun releaseId(url: String) =
+        Uri.decode(url.substringAfter("/player/release/", "").substringBefore('?').trim('/'))
+
+    private fun cards(doc: Document) = doc.select("a[hx-get*=/player/release/]").mapNotNull { a ->
+        val p = a.select("p")
+        val title = p.firstOrNull { it.hasAttr("title") }?.attr("title") ?: p.firstOrNull()?.text()
+        title?.let {
+            Release(releaseId(a.attr("hx-get")), it, p.getOrNull(1)?.text().orEmpty(),
                 a.selectFirst("img")?.absUrl("src").orEmpty())
-        }.distinctBy { it.id }
-        Log.i("Fairplayer", "${verified.size} catàlegs, ${list.size} llançaments")
-        check(list.isNotEmpty()) { "Cap llançament: potser ha canviat el format de la pàgina" }
-        return list
+        }
+    }
+
+    /** El llistat general, seguint les pàgines següents si n'hi ha */
+    suspend fun releases(): List<Release> {
+        val pending = mutableListOf("$ROOT/player/all/releases")
+        val seen = mutableSetOf<String>()
+        val found = mutableListOf<Release>()
+        while (pending.isNotEmpty() && seen.size < 60) {
+            val url = pending.removeAt(0)
+            if (!seen.add(url)) continue
+            val doc = get(url)
+            found += cards(doc)
+            pending += doc.select("[hx-get*=/player/all/]").map { it.absUrl("hx-get") }
+        }
+        check(found.isNotEmpty()) { "Cap llançament: potser ha canviat el format de la pàgina" }
+        return found.distinctBy { it.id }
+    }
+
+    /** La cerca de Fairplayer pot trobar discos que no surten al llistat general */
+    suspend fun search(query: String): List<Release> {
+        val body = withContext(Dispatchers.IO) {
+            Jsoup.connect("$ROOT/search/").data("q", query).header("Accept", "application/json")
+                .userAgent("SonaFP/0.1").ignoreContentType(true).maxBodySize(0).execute().body()
+        }
+        val items = JSONObject(body).getJSONArray("items")
+        val found = mutableListOf<Release>()
+        var artistPages = 0
+        for (i in 0 until items.length()) {
+            val o = items.getJSONObject(i)
+            val id = releaseId(o.optString("url"))
+            if (o.optString("type") == "album" && id.isNotEmpty()) {
+                val cover = o.optJSONObject("images")?.optJSONObject("default")?.optString("src").orEmpty()
+                found += Release(id, o.optString("name"), o.optString("artist"),
+                    if (cover.startsWith("/")) ROOT + cover else cover)
+            } else if (o.optString("type") == "artist" && o.optString("uid").isNotEmpty() && artistPages++ < 5) {
+                runCatching { found += cards(get("$ROOT/player/artist/${Uri.encode(o.optString("uid"), "@:")}")) }
+            }
+        }
+        return found.distinctBy { it.id }
     }
 
     suspend fun tracks(releaseId: String): List<Track> {
@@ -57,7 +93,7 @@ object Fairplayer {
     private suspend fun pageAudio(releaseId: String): Map<String, String> {
         val slug = releaseId.substringBefore('@')
         val site = releaseId.substringAfter('@')
-        var base = catalogs()[domain(site.substringBefore(':'))]?.trimEnd('/') ?: return emptyMap()
+        var base = catalogs()[domain(site.substringBefore(':'))]?.trimEnd('/') ?: "https://${site.substringBefore(':')}"
         val sub = site.substringAfter(':', "").trim('/')
         if (sub.isNotEmpty() && !base.endsWith("/$sub")) base += "/$sub"
         val page = get("$base/${Uri.encode(slug)}/")
