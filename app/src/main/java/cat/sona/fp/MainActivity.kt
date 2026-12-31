@@ -56,6 +56,7 @@ private fun App(future: ListenableFuture<MediaBrowser>) {
     var artist by remember { mutableStateOf<MediaItem?>(null) }
     var album by remember { mutableStateOf<MediaItem?>(null) }
     var query by remember { mutableStateOf<String?>(null) }
+    var web by remember { mutableStateOf(false) }
     var queue by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("Carregant…") }
     var retry by remember { mutableIntStateOf(0) }
@@ -70,17 +71,20 @@ private fun App(future: ListenableFuture<MediaBrowser>) {
 
     LaunchedEffect(Unit) { browser = future.await() }
     val folder = (album ?: artist)?.mediaId
-    LaunchedEffect(browser, folder, retry) {
+    LaunchedEffect(browser, folder, retry, web) {
         if (browser == null) return@LaunchedEffect
         children = emptyList()
         message = "Carregant…"
         if (folder != null) children = load(folder)
-        else { artists = load("artists"); albums = load("albums") }
+        else {
+            artists = load(if (web) "webring" else "artists")
+            albums = if (web) emptyList() else load("albums")
+        }
     }
     // Cerca també a Fairplayer, un cop s'ha deixat d'escriure
     LaunchedEffect(query) {
         val q = query?.trim().orEmpty()
-        if (q.length < 2 || browser == null) return@LaunchedEffect
+        if (web || q.length < 2 || browser == null) return@LaunchedEffect
         delay(600)
         load("S:$q")
         artists = load("artists"); albums = load("albums")
@@ -102,7 +106,7 @@ private fun App(future: ListenableFuture<MediaBrowser>) {
             prepare()
         }
     }
-    val open: (MediaItem) -> Unit = { if (it.mediaId.startsWith("A:")) artist = it else album = it }
+    val open: (MediaItem) -> Unit = { if (it.mediaId.startsWith("A:") || it.mediaId.startsWith("W:")) artist = it else album = it }
 
     Scaffold(bottomBar = { browser?.let { PlayerBar(it) { queue = !queue } } }) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
@@ -112,10 +116,17 @@ private fun App(future: ListenableFuture<MediaBrowser>) {
                 val top = folder == null && !queue
                 if (q != null && top) OutlinedTextField(q, { query = it }, Modifier.weight(1f),
                     singleLine = true, placeholder = { Text("Artista o disc") })
-                else Text(if (queue) "Cua" else (album ?: artist)?.title ?: "Artistes (${artists.size})",
+                else Text(if (queue) "Cua" else (album ?: artist)?.title ?: "${if (web) "Webs" else "Artistes"} (${artists.size})",
                     Modifier.weight(1f).padding(8.dp), style = MaterialTheme.typography.titleLarge, maxLines = 1)
                 if (q == null && top) IconButton({ query = "" }) {
                     Icon(painterResource(android.R.drawable.ic_menu_search), "Cerca")
+                }
+            }
+            if (folder == null && !queue && query == null) Row(Modifier.padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(false to "Fairplayer", true to "Webring").forEach { (value, label) ->
+                    FilterChip(web == value, { if (web != value) { artists = emptyList(); albums = emptyList(); web = value } },
+                        { Text(label) })
                 }
             }
             val current = album

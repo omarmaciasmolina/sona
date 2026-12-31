@@ -85,7 +85,10 @@ class PlaybackService : MediaLibraryService() {
     // El cotxe navega per lletres (llistes curtes); el mòbil demana "artists" sencer
     private suspend fun children(id: String): List<MediaItem> = when {
         id == "root" -> artists().map { letter(it) }.distinct().sorted()
-            .map { item("L:$it", it, "", "", true) }
+            .map { item("L:$it", it, "", "", true) } +
+            item("webring", "Webring Faircamp", "", "", true)
+        id == "webring" -> Webring.sites().map { album(it) }
+        id.startsWith("W:") -> Webring.releases(id.removePrefix("W:")).map { album(it) }
         id == "artists" -> artists()
         id == "albums" -> all().map { album(it) }
         id.startsWith("L:") -> artists().filter { letter(it) == id.removePrefix("L:") }
@@ -102,7 +105,8 @@ class PlaybackService : MediaLibraryService() {
             merge(Fairplayer.search(id.removePrefix("S:")))
             emptyList<MediaItem>()
         }
-        else -> cache[id] ?: Fairplayer.tracks(id).mapIndexed { i, t ->
+        else -> cache[id] ?: (if (id.startsWith("https://")) Webring.tracks(id)
+            else Fairplayer.tracks(id)).mapIndexed { i, t ->
             item("$id|$i", t.title, t.artist, t.cover, false, t.url)
         }.also { if (it.isNotEmpty()) cache[id] = it }
     }
