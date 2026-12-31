@@ -13,8 +13,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.res.painterResource
+import kotlinx.coroutines.delay
 import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaBrowser
@@ -41,58 +44,134 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun App(future: ListenableFuture<MediaBrowser>) {
     var browser by remember { mutableStateOf<MediaBrowser?>(null) }
-    var folder by remember { mutableStateOf("root") }
-    var list by remember { mutableStateOf(emptyList<MediaItem>()) }
+    var artists by remember { mutableStateOf(emptyList<MediaItem>()) }
+    var albums by remember { mutableStateOf(emptyList<MediaItem>()) }
+    var children by remember { mutableStateOf(emptyList<MediaItem>()) }
+    var artist by remember { mutableStateOf<MediaItem?>(null) }
+    var album by remember { mutableStateOf<MediaItem?>(null) }
+    var query by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf("Carregant…") }
-    var playing by remember { mutableStateOf("") }
-    var isPlaying by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
+    val mainList = rememberLazyListState()
 
     LaunchedEffect(Unit) { browser = future.await() }
-    DisposableEffect(browser) {
-        val listener = object : Player.Listener {
-            override fun onEvents(player: Player, events: Player.Events) {
-                playing = player.mediaMetadata.title?.toString().orEmpty()
-                isPlaying = player.isPlaying
-            }
-            override fun onPlayerError(error: PlaybackException) {
-                message = "Error de reproducció: ${error.errorCodeName}"
-            }
-        }
-        browser?.addListener(listener)
-        onDispose { browser?.removeListener(listener) }
-    }
+
+    val folder = (album ?: artist)?.mediaId
     LaunchedEffect(browser, folder, retry) {
         val b = browser ?: return@LaunchedEffect
-        list = emptyList()
+        children = emptyList()
         message = "Carregant…"
-        val result = b.getChildren(folder, 0, 500, null).await()
-        list = result.value.orEmpty()
-        message = if (result.resultCode != LibraryResult.RESULT_SUCCESS) "No s'ha pogut carregar"
-            else if (list.isEmpty()) "No hi ha res" else ""
+        suspend fun load(id: String): List<MediaItem> {
+            val result = b.getChildren(id, 0, Int.MAX_VALUE, null).await()
+            message = if (result.resultCode == LibraryResult.RESULT_SUCCESS) ""
+                else "No s'ha pogut carregar. Toca per tornar-ho a provar."
+            return result.value.orEmpty()
+        }
+        if (folder != null) children = load(folder)
+        else {
+            artists = load("artists")
+            albums = load("albums")
+        }
     }
-    BackHandler(folder != "root") { folder = "root" }
 
-    Scaffold(bottomBar = {
-        if (playing.isNotEmpty()) BottomAppBar {
-            Text(playing, Modifier.weight(1f).padding(start = 8.dp), maxLines = 1)
-            TextButton({ browser?.let { if (it.isPlaying) it.pause() else it.play() } }) {
-                Text(if (isPlaying) "Pausa" else "Reprodueix")
+    fun back() {
+        if (album != null) album = null
+        else if (artist != null) artist = null
+        else query = null
+    }
+    BackHandler(album != null || artist != null || query != null) { back() }
+
+    Scaffold(bottomBar = { browser?.let { PlayerBar(it) } }) { padding ->
+        Column(Modifier.padding(padding).fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (folder != null || query != null) TextButton({ back() }) { Text("Enrere") }
+                val q = query
+                if (q != null && folder == null) OutlinedTextField(q, { query = it }, Modifier.weight(1f),
+                    singleLine = true, placeholder = { Text("Artista o disc") })
+                else Text((album ?: artist)?.mediaMetadata?.title?.toString() ?: "Artistes",
+                    Modifier.weight(1f).padding(8.dp), style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                if (q == null && folder == null) IconButton({ query = "" }) {
+                    Icon(painterResource(android.R.drawable.ic_menu_search), "Cerca")
+                }
+            }
+            if (message.isNotEmpty()) TextButton({ retry++ }) { Text(message) }
+
+            val open: (MediaItem) -> Unit = { item ->
+                when {
+                    item.mediaId.startsWith("A:") -> artist = item
+                    item.mediaMetadata.isBrowsable == true -> album = item
+                    else -> browser?.run { setMediaItem(item); prepare(); play() }
+                }
+            }
+            val text = query?.trim().orEmpty()
+            fun matches(item: MediaItem) = item.mediaMetadata.title.toString().contains(text, true)
+            if (folder != null) key(folder) {
+                LazyColumn { items(children, key = { it.mediaId }) { Entry(it, open) } }
+            } else if (query != null) LazyColumn {
+                if (text.length >= 2) {
+                    items(artists.filter(::matches), key = { it.mediaId }) { Entry(it, open) }
+                    items(albums.filter(::matches), key = { it.mediaId }) { Entry(it, open) }
+                }
+            } else LazyColumn(state = mainList) {
+                items(artists, key = { it.mediaId }) { Entry(it, open) }
             }
         }
-    }) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize()) {
-            if (message.isNotEmpty()) TextButton({ retry++ }) { Text(message) }
-            LazyColumn {
-                items(list, key = { it.mediaId }) { item ->
-                    ListItem(
-                        headlineContent = { Text(item.mediaMetadata.title.toString()) },
-                        supportingContent = { Text(item.mediaMetadata.artist?.toString().orEmpty()) },
-                        modifier = Modifier.clickable {
-                            if (item.mediaMetadata.isBrowsable == true) folder = item.mediaId
-                            else browser?.run { setMediaItem(item); prepare(); play() }
-                        }
-                    )
+    }
+}
+
+@Composable
+private fun Entry(item: MediaItem, open: (MediaItem) -> Unit) {
+    ListItem(
+        headlineContent = { Text(item.mediaMetadata.title.toString()) },
+        supportingContent = { Text(item.mediaMetadata.artist?.toString().orEmpty()) },
+        modifier = Modifier.clickable { open(item) }
+    )
+}
+
+@Composable
+private fun PlayerBar(player: Player) {
+    var title by remember { mutableStateOf("") }
+    var artist by remember { mutableStateOf("") }
+    var playing by remember { mutableStateOf(false) }
+    var position by remember { mutableLongStateOf(0L) }
+    var duration by remember { mutableLongStateOf(0L) }
+    var drag by remember { mutableStateOf<Float?>(null) }
+    var error by remember { mutableStateOf("") }
+
+    // Consulta l'estat dos cops per segon
+    LaunchedEffect(player) {
+        while (true) {
+            title = player.mediaMetadata.title?.toString().orEmpty()
+            artist = player.mediaMetadata.artist?.toString().orEmpty()
+            playing = player.isPlaying
+            position = player.currentPosition
+            duration = player.duration.coerceAtLeast(0L)
+            error = player.playerError?.errorCodeName.orEmpty()
+            delay(500)
+        }
+    }
+
+    Surface(tonalElevation = 8.dp) {
+        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(title.ifEmpty { "Res en reproducció" }, maxLines = 1)
+            Text(error.ifEmpty { artist }, maxLines = 1, style = MaterialTheme.typography.bodySmall)
+            Slider(
+                value = drag ?: if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                onValueChange = { drag = it },
+                onValueChangeFinished = { drag?.let { player.seekTo((it * duration).toLong()) }; drag = null },
+                enabled = duration > 0
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(32.dp)) {
+                IconButton({ player.seekToPrevious() }) {
+                    Icon(painterResource(android.R.drawable.ic_media_previous), "Anterior")
+                }
+                IconButton({ if (player.isPlaying) player.pause() else { player.prepare(); player.play() } }) {
+                    Icon(painterResource(if (playing) android.R.drawable.ic_media_pause
+                        else android.R.drawable.ic_media_play), "Reprodueix o pausa")
+                }
+                IconButton({ player.seekToNext() }) {
+                    Icon(painterResource(android.R.drawable.ic_media_next), "Següent")
                 }
             }
         }

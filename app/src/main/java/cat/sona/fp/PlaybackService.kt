@@ -18,6 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
+import java.text.Collator
+import java.text.Normalizer
+import java.util.Locale
 
 /** El mateix servei alimenta el mòbil i Android Auto */
 class PlaybackService : MediaLibraryService() {
@@ -52,13 +55,40 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private val root by lazy { item("root", "Sona FP", "", "", true) }
+    private var releases: List<Release>? = null
+    private val collator = Collator.getInstance(Locale("ca"))
 
-    private suspend fun children(id: String): List<MediaItem> = cache[id] ?: run {
-        if (id == "root") Fairplayer.releases().map { item(it.id, it.title, it.artist, it.cover, true) }
-        else Fairplayer.tracks(id).mapIndexed { i, t ->
+    private suspend fun all() = releases ?: Fairplayer.releases()
+        .sortedWith(compareBy(collator) { it.title }).also { releases = it }
+
+    private fun album(r: Release) = item(r.id, r.title, r.artist, r.cover, true)
+
+    private fun name(r: Release) = r.artist.trim().ifEmpty { "Artista desconegut" }
+
+    private suspend fun artists(): List<MediaItem> =
+        all().groupBy { name(it).lowercase() }.map { (key, list) ->
+            val count = if (list.size == 1) "1 disc" else "${list.size} discos"
+            item("A:$key", name(list.first()), count, list.first().cover, true)
+        }.sortedWith(compareBy(collator) { it.mediaMetadata.title.toString() })
+
+    private fun letter(item: MediaItem): String {
+        val c = Normalizer.normalize(item.mediaMetadata.title.toString(), Normalizer.Form.NFD)
+            .first().uppercaseChar()
+        return if (c in 'A'..'Z') c.toString() else "#"
+    }
+
+    // El cotxe navega per lletres (llistes curtes); el mòbil demana "artists" sencer
+    private suspend fun children(id: String): List<MediaItem> = when {
+        id == "root" -> artists().map { letter(it) }.distinct().sorted()
+            .map { item("L:$it", it, "", "", true) }
+        id == "artists" -> artists()
+        id == "albums" -> all().map { album(it) }
+        id.startsWith("L:") -> artists().filter { letter(it) == id.removePrefix("L:") }
+        id.startsWith("A:") -> all().filter { name(it).lowercase() == id.removePrefix("A:") }.map { album(it) }
+        else -> cache[id] ?: Fairplayer.tracks(id).mapIndexed { i, t ->
             item("$id|$i", t.title, t.artist, t.cover, false, t.url)
-        }
-    }.also { if (it.isNotEmpty()) cache[id] = it }
+        }.also { if (it.isNotEmpty()) cache[id] = it }
+    }
 
     private val callback = object : MediaLibrarySession.Callback {
         override fun onGetLibraryRoot(session: MediaLibrarySession, browser: MediaSession.ControllerInfo,
