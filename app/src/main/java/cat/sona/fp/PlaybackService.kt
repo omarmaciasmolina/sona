@@ -1,0 +1,91 @@
+package cat.sona.fp
+
+import android.net.Uri
+import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
+import androidx.media3.session.MediaSession
+import androidx.media3.session.SessionError
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.guava.future
+
+/** El mateix servei alimenta el mòbil i Android Auto */
+class PlaybackService : MediaLibraryService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val cache = mutableMapOf<String, List<MediaItem>>()
+    private lateinit var session: MediaLibrarySession
+
+    override fun onCreate() {
+        super.onCreate()
+        val audio = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build()
+        val player = ExoPlayer.Builder(this)
+            .setAudioAttributes(audio, true).setHandleAudioBecomingNoisy(true).build()
+        session = MediaLibrarySession.Builder(this, player, callback).build()
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
+
+    override fun onDestroy() {
+        session.player.release()
+        session.release()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun item(id: String, title: String, artist: String, cover: String,
+                     folder: Boolean, url: String? = null): MediaItem {
+        val meta = MediaMetadata.Builder().setTitle(title).setArtist(artist)
+            .setIsBrowsable(folder).setIsPlayable(!folder)
+        if (cover.startsWith("https://")) meta.setArtworkUri(Uri.parse(cover))
+        return MediaItem.Builder().setMediaId(id).setMediaMetadata(meta.build()).setUri(url).build()
+    }
+
+    private val root by lazy { item("root", "Sona FP", "", "", true) }
+
+    private suspend fun children(id: String): List<MediaItem> = cache[id] ?: run {
+        if (id == "root") Fairplayer.releases().map { item(it.id, it.title, it.artist, it.cover, true) }
+        else Fairplayer.tracks(id).mapIndexed { i, t ->
+            item("$id|$i", t.title, t.artist, t.cover, false, t.url)
+        }
+    }.also { if (it.isNotEmpty()) cache[id] = it }
+
+    private val callback = object : MediaLibrarySession.Callback {
+        override fun onGetLibraryRoot(session: MediaLibrarySession, browser: MediaSession.ControllerInfo,
+                                      params: LibraryParams?) =
+            scope.future { LibraryResult.ofItem(root, params) }
+
+        override fun onGetChildren(session: MediaLibrarySession, browser: MediaSession.ControllerInfo,
+                                   parentId: String, page: Int, pageSize: Int,
+                                   params: LibraryParams?): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> =
+            scope.future {
+                try {
+                    val list = children(parentId).drop(page * pageSize).take(pageSize)
+                    LibraryResult.ofItemList(list, params)
+                } catch (e: Exception) {
+                    Log.e("Fairplayer", "No s'ha pogut carregar $parentId", e)
+                    LibraryResult.ofError(SessionError.ERROR_IO)
+                }
+            }
+
+        // En triar una cançó, es posa a la cua tot el disc
+        override fun onSetMediaItems(mediaSession: MediaSession, controller: MediaSession.ControllerInfo,
+                                     mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long) =
+            scope.future {
+                val id = mediaItems.first().mediaId
+                val album = children(id.substringBeforeLast('|'))
+                val index = album.indexOfFirst { it.mediaId == id }.coerceAtLeast(0)
+                MediaSession.MediaItemsWithStartPosition(album, index, 0L)
+            }
+    }
+}
